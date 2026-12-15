@@ -2,6 +2,13 @@ esphome:
   name: solar-controller
   friendly_name: Solar Controller
   min_version: 2026.11.0
+  devices:
+    - id: planets
+      name: Planeten
+      relation: child
+    - id: warm_white
+      name: Warmweiß
+      relation: child
   includes:
     - globe_lamp.h
   on_boot:
@@ -9,7 +16,8 @@ esphome:
     then:
       - lambda: |-
           globe_lamp.setup({id(globe_sun), id(mercury), id(venus), id(earth), id(mars),
-                            id(jupiter), id(saturn), id(uranus), id(neptune), id(pluto)});
+                            id(jupiter), id(saturn), id(uranus), id(neptune), id(pluto)},
+                           id(warm_light));
           id(led_fault).publish_state(id(thermal_fault).state);
 
 esp32:
@@ -31,6 +39,9 @@ api:
   encryption:
     key: !secret solar_controller_api_key
   reboot_timeout: 0s
+  on_client_connected:
+    - lambda: |-
+        ESP_LOGI("boot", "Reset reason=%d uptime=%.1fs", (int) esp_reset_reason(), millis() / 1000.0f);
 
 ota:
   - platform: esphome
@@ -42,6 +53,11 @@ output:
     id: fault_indicator
 
 binary_sensor:
+  - platform: template
+    name: Warm white active
+    device_id: warm_white
+    lambda: return globe_lamp.warm_active();
+
   - platform: gpio
     id: thermal_fault
     pin:
@@ -59,6 +75,13 @@ binary_sensor:
       - lambda: |-
           if (x) id(fault_indicator).turn_on();
           else id(fault_indicator).turn_off();
+
+  - platform: template
+    name: USB host connected
+    id: usb_host_connected
+    device_class: connectivity
+    entity_category: diagnostic
+    icon: mdi:usb
 
   - platform: gpio
     id: encoder_button
@@ -88,12 +111,26 @@ script:
 
 button:
   - platform: template
+    name: Save colours
+    device_id: planets
+    icon: mdi:content-save
+    on_press:
+      - lambda: globe_lamp.save_colours();
+  - platform: template
+    name: Save warm white
+    device_id: warm_white
+    icon: mdi:content-save
+    on_press:
+      - lambda: globe_lamp.save_warm_white();
+  - platform: template
     name: Planet colours
+    device_id: planets
     icon: mdi:solar-system
     on_press:
       - lambda: if (!id(led_fault).state) globe_lamp.preset(false);
   - platform: template
     name: Warm white
+    device_id: warm_white
     icon: mdi:lightbulb-on
     on_press:
       - lambda: if (!id(led_fault).state) globe_lamp.preset(true);
@@ -103,8 +140,25 @@ button:
     entity_category: config
     on_press:
       - lambda: |-
-          if (!id(thermal_fault).state && id(led_current).get_raw_state() < 0.400f * 0.276f)
+          const float measured_ma = id(led_current).get_raw_state() * 3623.1884f;
+          if (!id(thermal_fault).state && std::isfinite(measured_ma) && measured_ma < globe_lamp.active_budget_ma())
             id(led_fault).publish_state(false);
+
+number:
+  - platform: template
+    id: psu_current_limit
+    name: Current limit
+    entity_category: config
+    icon: mdi:current-dc
+    unit_of_measurement: mA
+    min_value: 100
+    max_value: 1600
+    step: 50
+    initial_value: 1600
+    optimistic: true
+    restore_value: true
+    update_interval: never
+    mode: slider
 
 sensor:
   - platform: wifi_signal
@@ -131,18 +185,47 @@ sensor:
     device_class: current
     unit_of_measurement: mA
     accuracy_decimals: 0
-    # U402 and R403 give 276 mV/A. Trip on three readings 200 mA over budget.
+    # U402 and R403 give 276 mV/A (3623.19 mA/V). Regulate live against the
+    # active current limit (400 mA on a USB host, otherwise Current limit) and
+    # trip if three consecutive samples remain 200 mA over budget.
     on_raw_value:
       - lambda: |-
-          static int consecutive = 0;
-          if (id(led_power).is_enabled() && (!std::isfinite(x) || x >= 0.600f * 0.276f)) {
-            if (++consecutive == 3) id(trip).execute();
-          } else {
-            consecutive = 0;
+          const float measured_ma = std::isfinite(x) ? x * 3623.1884f : NAN;
+          const float psu_ma = id(psu_current_limit).has_state() ? id(psu_current_limit).state : NAN;
+          if (globe_lamp.regulate(measured_ma, id(led_power).is_enabled(), psu_ma)) {
+            id(trip).execute();
           }
+          const bool usb = globe_lamp.usb_host_connected();
+          if (!id(usb_host_connected).has_state() || id(usb_host_connected).state != usb)
+            id(usb_host_connected).publish_state(usb);
+          const float budget = globe_lamp.active_budget_ma();
+          if (!id(active_current_limit).has_state() || id(active_current_limit).state != budget)
+            id(active_current_limit).publish_state(budget);
+          const float scale = globe_lamp.scale_percent();
+          if (!id(output_scale).has_state() || id(output_scale).state != scale)
+            id(output_scale).publish_state(scale);
     filters:
       - multiply: 3623.1884
       - throttle: 2s
+
+  - platform: template
+    id: active_current_limit
+    name: Active current limit
+    entity_category: diagnostic
+    device_class: current
+    unit_of_measurement: mA
+    accuracy_decimals: 0
+    update_interval: never
+    icon: mdi:flash-alert-outline
+
+  - platform: template
+    id: output_scale
+    name: Output scale
+    entity_category: diagnostic
+    unit_of_measurement: "%"
+    accuracy_decimals: 0
+    update_interval: never
+    icon: mdi:brightness-percent
 
 power_supply:
   - id: led_power
@@ -159,22 +242,38 @@ light:
     channel_colors: GRBW
     num_leds: 70
     power_supply: led_power
-    # Shared across all ten globes while powered from a computer USB port.
-    power_estimation:
-      max_current_ma: 400
 
-  # Seven LEDs per globe, in wiring order from the controller.
-  - <<: &globe
+  # One full-chain warm light, mutually exclusive with the ten planet lights.
+  - <<: &partition
       platform: partition
       gamma_correct: 1.0
-      default_transition_length: 200ms
-      restore_mode: RESTORE_AND_OFF
       on_turn_on:
         - if:
             condition:
               binary_sensor.is_on: led_fault
             then:
               - script.execute: trip
+    id: warm_light
+    name: Warm white
+    device_id: warm_white
+    icon: mdi:lightbulb-on
+    default_transition_length: 0s
+    restore_mode: ALWAYS_OFF
+    on_state:
+      - lambda: globe_lamp.changed(true);
+    segments:
+      - id: globes
+        from: 0
+        to: 69
+
+  # Seven LEDs per globe, in wiring order from the controller.
+  - <<: &globe
+      <<: *partition
+      device_id: planets
+      default_transition_length: 200ms
+      restore_mode: RESTORE_AND_OFF
+      on_state:
+        - lambda: globe_lamp.changed(false);
     id: globe_sun
     name: Sun
     segments:

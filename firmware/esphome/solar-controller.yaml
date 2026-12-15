@@ -1,0 +1,226 @@
+esphome:
+  name: solar-controller
+  friendly_name: Solar Controller
+  min_version: 2026.11.0
+  includes:
+    - globe_lamp.h
+  on_boot:
+    priority: -100
+    then:
+      - lambda: |-
+          globe_lamp.setup({id(globe_sun), id(mercury), id(venus), id(earth), id(mars),
+                            id(jupiter), id(saturn), id(uranus), id(neptune), id(pluto)});
+          id(led_fault).publish_state(id(thermal_fault).state);
+
+esp32:
+  variant: esp32c6
+  flash_size: 4MB
+  framework:
+    type: esp-idf
+
+logger:
+  hardware_uart: USB_SERIAL_JTAG
+  logs:
+    sensor: INFO
+
+wifi:
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+
+api:
+  encryption:
+    key: !secret solar_controller_api_key
+  reboot_timeout: 0s
+
+ota:
+  - platform: esphome
+    encryption:
+
+output:
+  - platform: gpio
+    pin: GPIO19
+    id: fault_indicator
+
+binary_sensor:
+  - platform: gpio
+    id: thermal_fault
+    pin:
+      number: GPIO1
+      inverted: true
+    on_press:
+      - script.execute: trip
+
+  - platform: template
+    name: LED fault
+    id: led_fault
+    device_class: problem
+    entity_category: diagnostic
+    on_state:
+      - lambda: |-
+          if (x) id(fault_indicator).turn_on();
+          else id(fault_indicator).turn_off();
+
+  - platform: gpio
+    id: encoder_button
+    pin:
+      number: GPIO6
+      inverted: true
+    filters:
+      - delayed_on_off: 30ms
+    on_click:
+      min_length: 30ms
+      max_length: 800ms
+      then:
+        - if:
+            condition:
+              binary_sensor.is_on: led_fault
+            then:
+              - button.press: reset_fault
+            else:
+              - lambda: globe_lamp.press();
+
+script:
+  - id: trip
+    then:
+      - lambda: |-
+          id(led_fault).publish_state(true);
+          globe_lamp.off();
+
+button:
+  - platform: template
+    name: Planet colours
+    icon: mdi:solar-system
+    on_press:
+      - lambda: if (!id(led_fault).state) globe_lamp.preset(false);
+  - platform: template
+    name: Warm white
+    icon: mdi:lightbulb-on
+    on_press:
+      - lambda: if (!id(led_fault).state) globe_lamp.preset(true);
+  - platform: template
+    name: Reset LED fault
+    id: reset_fault
+    entity_category: config
+    on_press:
+      - lambda: |-
+          if (!id(thermal_fault).state && id(led_current).get_raw_state() < 0.400f * 0.276f)
+            id(led_fault).publish_state(false);
+
+sensor:
+  - platform: wifi_signal
+    name: Wi-Fi signal
+    update_interval: 30s
+  - platform: rotary_encoder
+    id: encoder
+    pin_a: GPIO3
+    pin_b: GPIO2
+    resolution: 2
+    restore_mode: ALWAYS_ZERO
+    on_clockwise:
+      - lambda: if (!id(led_fault).state) globe_lamp.step(1);
+    on_anticlockwise:
+      - lambda: if (!id(led_fault).state) globe_lamp.step(-1);
+  - platform: adc
+    id: led_current
+    name: LED current
+    entity_category: diagnostic
+    pin: GPIO0
+    attenuation: 2.5db
+    samples: 8
+    update_interval: 100ms
+    device_class: current
+    unit_of_measurement: mA
+    accuracy_decimals: 0
+    # U402 and R403 give 276 mV/A. Trip on three readings 200 mA over budget.
+    on_raw_value:
+      - lambda: |-
+          static int consecutive = 0;
+          if (id(led_power).is_enabled() && (!std::isfinite(x) || x >= 0.600f * 0.276f)) {
+            if (++consecutive == 3) id(trip).execute();
+          } else {
+            consecutive = 0;
+          }
+    filters:
+      - multiply: 3623.1884
+      - throttle: 2s
+
+power_supply:
+  - id: led_power
+    pin: GPIO5
+    enable_time: 50ms
+    keep_on_time: 0ms
+
+light:
+  - platform: esp32_rmt_led_strip
+    id: globes
+    internal: true
+    pin: GPIO7
+    chipset: SK6812
+    channel_colors: GRBW
+    num_leds: 70
+    power_supply: led_power
+    # Shared across all ten globes while powered from a computer USB port.
+    power_estimation:
+      max_current_ma: 400
+
+  # Seven LEDs per globe, in wiring order from the controller.
+  - <<: &globe
+      platform: partition
+      gamma_correct: 1.0
+      default_transition_length: 200ms
+      restore_mode: RESTORE_AND_OFF
+      on_turn_on:
+        - if:
+            condition:
+              binary_sensor.is_on: led_fault
+            then:
+              - script.execute: trip
+    id: globe_sun
+    name: Sun
+    segments:
+      - {id: globes, from: 0, to: 6}
+  - <<: *globe
+    id: mercury
+    name: Mercury
+    segments:
+      - {id: globes, from: 7, to: 13}
+  - <<: *globe
+    id: venus
+    name: Venus
+    segments:
+      - {id: globes, from: 14, to: 20}
+  - <<: *globe
+    id: earth
+    name: Earth
+    segments:
+      - {id: globes, from: 21, to: 27}
+  - <<: *globe
+    id: mars
+    name: Mars
+    segments:
+      - {id: globes, from: 28, to: 34}
+  - <<: *globe
+    id: jupiter
+    name: Jupiter
+    segments:
+      - {id: globes, from: 35, to: 41}
+  - <<: *globe
+    id: saturn
+    name: Saturn
+    segments:
+      - {id: globes, from: 42, to: 48}
+  - <<: *globe
+    id: uranus
+    name: Uranus
+    segments:
+      - {id: globes, from: 49, to: 55}
+  - <<: *globe
+    id: neptune
+    name: Neptune
+    segments:
+      - {id: globes, from: 56, to: 62}
+  - <<: *globe
+    id: pluto
+    name: Pluto
+    segments:
+      - {id: globes, from: 63, to: 69}

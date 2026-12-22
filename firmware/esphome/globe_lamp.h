@@ -18,7 +18,9 @@ class GlobeLamp {
   static constexpr float USB_BUDGET_MA = 400.0f;
   static constexpr float TRIP_MARGIN_MA = 200.0f;
   static constexpr float SCALE_MIN = 0.05f;
+  static constexpr float MIN_BRIGHTNESS = 0.02f;
   static constexpr int OVERCURRENT_SAMPLES = 3;
+  static constexpr int SAVE_DELAY_TICKS = 5;  // 500ms at 100ms regulate() cadence.
 
   void setup(Lights lights, Light *warm) {
     lights_ = lights;
@@ -27,6 +29,8 @@ class GlobeLamp {
         esphome::fnv1_hash("solar-controller.planet-colours.v1"), true);
     warm_storage_ = esphome::global_preferences->make_preference<WarmSetting>(
         esphome::fnv1_hash("solar-controller.warm-white.v2"), true);
+    state_storage_ = esphome::global_preferences->make_preference<SavedState>(
+        esphome::fnv1_hash("solar-controller.lamp-state.v1"), true);
     if (!warm_storage_.load(&warm_setting_)) {
       // The first version stored only RGBW. Start with the previous mean level.
       auto legacy = esphome::global_preferences->make_preference<RGBW>(
@@ -39,10 +43,29 @@ class GlobeLamp {
       warm_storage_.save(&warm_setting_);
     }
     storage_.load(&colours_);
+
+    SavedState loaded{};
+    if (state_storage_.load(&loaded) && loaded.brightness_bp >= 200 && loaded.brightness_bp <= 10000) {
+      saved_state_ = loaded;
+      has_saved_state_ = true;
+      brightness_ = std::clamp(loaded.brightness_bp / 10000.0f, MIN_BRIGHTNESS, 1.0f);
+    } else {
+      float total = 0;
+      for (auto *light : lights_)
+        total += light->remote_values.get_brightness();
+      brightness_ = std::clamp(total / lights_.size(), MIN_BRIGHTNESS, 1.0f);
+    }
+    last_warm_ = false;
+
+    switching_ = true;
     for (size_t i = 0; i < lights_.size(); ++i)
-      paint(lights_[i], colours_[i], false);
-    paint(warm_, warm_setting_.colour, false, warm_setting_.level);
-    ESP_LOGI("globe_lamp", "Ready (reset_reason=%d)", static_cast<int>(esp_reset_reason()));
+      paint(lights_[i], colours_[i], false, brightness_);
+    paint(warm_, warm_setting_.colour, false, brightness_);
+    switching_ = false;
+    warm_was_on_ = false;
+    warm_brightness_ = brightness_;
+    ESP_LOGI("globe_lamp", "Ready (reset_reason=%d, brightness=%.0f%%)",
+             static_cast<int>(esp_reset_reason()), brightness_ * 100.0f);
   }
 
   bool warm_active() const { return warm_ && warm_->remote_values.is_on(); }
@@ -59,6 +82,9 @@ class GlobeLamp {
 
     if (!warm_)
       return false;
+
+    if (save_countdown_ > 0 && --save_countdown_ == 0)
+      flush_state();
 
     if (!led_power_on || (!warm_active() && !lit())) {
       overcurrent_count_ = 0;
@@ -116,6 +142,21 @@ class GlobeLamp {
     ESP_LOGI("globe_lamp", "Warm white saved to flash");
   }
 
+  void flush_state() {
+    save_countdown_ = 0;
+    if (!warm_)
+      return;
+    const SavedState next{to_bp(brightness_), 0, 0};
+    if (has_saved_state_ && next.brightness_bp == saved_state_.brightness_bp)
+      return;
+    if (!state_storage_.save(&next) || !esphome::global_preferences->sync()) {
+      ESP_LOGE("globe_lamp", "Could not save lamp state to flash");
+      return;
+    }
+    saved_state_ = next;
+    has_saved_state_ = true;
+  }
+
   void off() {
     if (!warm_)  // GPIO fault reported before on_boot.
       return;
@@ -125,12 +166,14 @@ class GlobeLamp {
   }
 
   void preset(bool warm) {
+    if (!warm_)
+      return;
     if (warm) {
-      paint(warm_, warm_setting_.colour, true, warm_setting_.level);
+      paint(warm_, warm_setting_.colour, true, brightness_);
       return;
     }
     for (size_t i = 0; i < lights_.size(); ++i)
-      paint(lights_[i], colours_[i], true);
+      paint(lights_[i], colours_[i], true, brightness_);
   }
 
   // Both sets of partitions write to the same strip. Stop the inactive set's
@@ -138,11 +181,25 @@ class GlobeLamp {
   void changed(bool warm_command) {
     if (!warm_ || switching_)
       return;
-    if (!warm_command && !warm_active() && !warm_->current_values.is_on())
-      return;
     const bool planets = lit();
+    if (!warm_command && !warm_active() && !warm_->current_values.is_on()) {
+      if (planets)
+        record_state(false, mean_lit_brightness());
+      return;
+    }
     switching_ = true;
     if (warm_active() && (warm_command || !planets)) {
+      float wb = std::clamp(warm_->remote_values.get_brightness(), MIN_BRIGHTNESS, 1.0f);
+      // If warm white was toggled on without an explicit brightness change
+      // (e.g. Home Assistant switch), adopt the current shared brightness.
+      if (!warm_was_on_ && std::fabs(wb - warm_brightness_) < 0.002f &&
+          std::fabs(wb - brightness_) >= 0.002f) {
+        wb = brightness_;
+        warm_->turn_on().set_brightness(wb).set_transition_length(0).perform();
+      }
+      warm_was_on_ = true;
+      warm_brightness_ = wb;
+      record_state(true, wb);
       bool cleared = false;
       for (auto *light : lights_) {
         if (warm_command && !light->remote_values.is_on() && !light->current_values.is_on() &&
@@ -155,42 +212,54 @@ class GlobeLamp {
         warm_->get_output()->update_state(warm_);
     } else if (planets) {
       warm_->turn_off().set_transition_length(0).perform();
+      warm_was_on_ = false;
+      warm_brightness_ = std::clamp(warm_->remote_values.get_brightness(), MIN_BRIGHTNESS, 1.0f);
+      record_state(false, mean_lit_brightness());
       for (auto *light : lights_)
         light->get_output()->update_state(light);
+    } else if (warm_command) {
+      warm_was_on_ = false;
+      warm_brightness_ = std::clamp(warm_->remote_values.get_brightness(), MIN_BRIGHTNESS, 1.0f);
     }
     switching_ = false;
   }
 
   void press() {
+    if (!warm_)
+      return;
     if (warm_active()) {
       warm_->turn_off().set_transition_length(0).perform();
     } else if (!lit()) {
       for (auto *light : lights_)
-        light->turn_on().perform();
+        light->turn_on().set_brightness(brightness_).perform();
     } else {
-      preset(true);
+      warm_->turn_on().set_brightness(brightness_).set_transition_length(0).perform();
     }
   }
 
   void step(int direction) {
+    if (!warm_)
+      return;
     const bool active = warm_active() || lit();
     if (!active && direction < 0)
       return;
     // Thirty detents from 2% to full brightness, as on the original lamp.
     const float ratio = std::pow(50.0f, direction / 29.0f);
+    const float wake_level = std::clamp(brightness_ * ratio, MIN_BRIGHTNESS, 1.0f);
     auto adjust = [&](Light *light) {
       const auto &v = light->remote_values;
       if (active && !v.is_on())
         return;
-      const float level = v.get_brightness() * ratio;
+      const float level = active ? v.get_brightness() * ratio : wake_level;
       if (level < 0.0199f && direction < 0 && active) {
         light->turn_off().set_transition_length(0).perform();
       } else {
-        light->turn_on().set_brightness(std::clamp(level, 0.02f, 1.0f))
+        light->turn_on().set_brightness(std::clamp(level, MIN_BRIGHTNESS, 1.0f))
             .set_transition_length(0).perform();
       }
     };
-    if (warm_active())
+    const bool warm = active ? warm_active() : last_warm_;
+    if (warm)
       adjust(warm_);
     else
       for (auto *light : lights_)
@@ -200,11 +269,15 @@ class GlobeLamp {
  private:
   struct RGBW { uint8_t r, g, b, w; };
   struct WarmSetting { RGBW colour; uint8_t level; };
+  struct SavedState { uint16_t brightness_bp; uint8_t warm; uint8_t reserved; };
   using Palette = std::array<RGBW, 10>;
   static constexpr RGBW DEFAULT_WARM_WHITE{255, 110, 0, 60};
   esphome::ESPPreferenceObject storage_;
   esphome::ESPPreferenceObject warm_storage_;
+  esphome::ESPPreferenceObject state_storage_;
   WarmSetting warm_setting_{DEFAULT_WARM_WHITE, 255};
+  SavedState saved_state_{};
+  bool has_saved_state_{false};
   // Default linear RGBW palette in chain order, until the first explicit save.
   Palette colours_{{
       {255, 130, 0, 0},   // Sun
@@ -228,17 +301,43 @@ class GlobeLamp {
                : RGBW{c.r, c.g, c.b, c.w};
   }
 
-  static void paint(Light *light, RGBW c, bool on, uint8_t level = 0) {
+  static uint16_t to_bp(float brightness) {
+    return static_cast<uint16_t>(
+        std::clamp<long>(std::lround(brightness * 10000.0f), 200L, 10000L));
+  }
+
+  static void paint(Light *light, RGBW c, bool on, float brightness = -1.0f) {
     // ESPHome normalises RGB to its largest component. Keep its absolute gain.
     const float peak = std::max({c.r, c.g, c.b});
     const float divisor = std::max(peak, 1.0f);  // White-only colours have no RGB.
     auto call = light->make_call();
-    if (level)
-      call.set_brightness(level / 255.0f);
+    if (brightness > 0.0f)
+      call.set_brightness(std::clamp(brightness, MIN_BRIGHTNESS, 1.0f));
     call.set_state(on).set_color_mode(esphome::light::ColorMode::RGB_WHITE)
         .set_color_brightness(peak / 255.0f)
         .set_rgbw(c.r / divisor, c.g / divisor, c.b / divisor, c.w / 255.0f)
         .set_transition_length(0).perform();
+  }
+
+  float mean_lit_brightness() const {
+    float total = 0.0f;
+    int count = 0;
+    for (auto *light : lights_) {
+      if (light->remote_values.is_on()) {
+        total += light->remote_values.get_brightness();
+        ++count;
+      }
+    }
+    return count > 0 ? std::clamp(total / count, MIN_BRIGHTNESS, 1.0f) : brightness_;
+  }
+
+  void record_state(bool warm, float brightness) {
+    const float clamped = std::clamp(brightness, MIN_BRIGHTNESS, 1.0f);
+    const bool brightness_changed = to_bp(clamped) != to_bp(brightness_);
+    last_warm_ = warm;
+    brightness_ = clamped;
+    if (brightness_changed || !has_saved_state_)
+      save_countdown_ = SAVE_DELAY_TICKS;
   }
 
   bool lit() const {
@@ -273,6 +372,11 @@ class GlobeLamp {
 
   Lights lights_{};
   Light *warm_{nullptr};
+  bool last_warm_{false};
+  bool warm_was_on_{false};
+  float brightness_{1.0f};
+  float warm_brightness_{1.0f};
+  int save_countdown_{0};
   bool switching_{false};
   bool usb_host_{false};
   float active_budget_ma_{MAX_BUDGET_MA};

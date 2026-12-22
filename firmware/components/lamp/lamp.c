@@ -52,15 +52,15 @@ static const char *const GLOBE_NAMES[LAMP_GLOBE_COUNT] = {
 
 // Starting points for tuning on the real globes with 'globe'.
 static const led_ring_rgbw_t DEFAULT_GLOBES[LAMP_GLOBE_COUNT] = {
-    {255, 110, 0, 60},  // Sun
+    {255, 130, 0, 0},   // Sun
     {40, 30, 20, 120},  // Mercury
-    {160, 110, 20, 60}, // Venus
-    {0, 60, 200, 40},   // Earth
-    {220, 50, 10, 10},  // Mars
-    {200, 100, 30, 60}, // Jupiter
-    {180, 130, 40, 80}, // Saturn
-    {20, 160, 170, 30}, // Uranus
-    {10, 40, 255, 10},  // Neptune
+    {210, 88, 5, 22},   // Venus
+    {0, 65, 200, 40},   // Earth
+    {255, 22, 0, 0},    // Mars
+    {220, 72, 5, 22},   // Jupiter
+    {220, 150, 0, 15},  // Saturn
+    {0, 155, 145, 50},  // Uranus
+    {0, 80, 245, 10},   // Neptune
     {120, 70, 50, 60},  // Pluto
 };
 

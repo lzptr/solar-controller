@@ -205,11 +205,19 @@ class GlobeLamp {
   esphome::ESPPreferenceObject storage_;
   esphome::ESPPreferenceObject warm_storage_;
   WarmSetting warm_setting_{DEFAULT_WARM_WHITE, 255};
-  // Original linear RGBW palette in chain order, until the first explicit save.
+  // Default linear RGBW palette in chain order, until the first explicit save.
   Palette colours_{{
-      DEFAULT_WARM_WHITE, {40,30,20,120}, {160,110,20,60}, {0,60,200,40},
-      {220,50,10,10}, {200,100,30,60}, {180,130,40,80}, {20,160,170,30},
-      {10,40,255,10}, {120,70,50,60}}};
+      {255, 130, 0, 0},   // Sun
+      {40, 30, 20, 120},  // Mercury
+      {210, 88, 5, 22},   // Venus
+      {0, 65, 200, 40},   // Earth
+      {255, 22, 0, 0},    // Mars
+      {220, 72, 5, 22},   // Jupiter
+      {220, 150, 0, 15},  // Saturn
+      {0, 155, 145, 50},  // Uranus
+      {0, 80, 245, 10},   // Neptune
+      {120, 70, 50, 60},  // Pluto
+  }};
 
   // Use the target RGBW before on/off, dimming and current limiting.
   static RGBW current_colour(const Light *light) {

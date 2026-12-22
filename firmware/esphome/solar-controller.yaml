@@ -19,6 +19,9 @@ esphome:
                             id(jupiter), id(saturn), id(uranus), id(neptune), id(pluto)},
                            id(warm_light));
           id(led_fault).publish_state(id(thermal_fault).state);
+  on_shutdown:
+    then:
+      - lambda: globe_lamp.flush_state();
 
 esp32:
   variant: esp32c6
